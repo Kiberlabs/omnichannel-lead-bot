@@ -825,3 +825,31 @@ def test_leadstore_wal_busy_timeout_and_windows_rmtree_cleanup(tmp_path: Path) -
     gc.collect()
     shutil.rmtree(wal_dir)
     assert not wal_dir.exists()
+
+
+def test_pareto_nlu_contract_locks_and_long_uncached_parity() -> None:
+    from dataclasses import fields
+    from lead_bot.nlu import NLUResult, detect_language
+
+    assert tuple(f.name for f in fields(NLUResult)) == (
+        "intent",
+        "lang",
+        "service_need",
+        "budget_eur",
+        "urgent",
+    )
+    assert classify_message("Gracias", "en").lang == "en"
+    assert detect_language("¿hello?", "en") == "es"
+    assert detect_language("¿hello need?", "en") == "en"
+    assert detect_language("¿hello need?", "es") == "es"
+    assert detect_language("¿hello need company?", "es") == "en"
+    assert extract_budget_eur("presupuesto 4k") is None
+
+    long_msg = ("hola " * 70) + "necesito bot whatsapp urgente 1.250€"
+    assert len(long_msg) > 256
+    res = classify_message(long_msg)
+    assert res.intent == Intent.SERVICE_INQUIRY
+    assert res.lang == "es"
+    assert res.service_need == "messaging_bot"
+    assert res.budget_eur == 1250.0
+    assert res.urgent is True
