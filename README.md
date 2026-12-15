@@ -1,6 +1,10 @@
 # KiberLabs — 24/7 Omnichannel B2B Lead Qualification Bot
 
 [![CI](https://github.com/Kiberlabs/omnichannel-lead-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Kiberlabs/omnichannel-lead-bot/actions/workflows/ci.yml)
+[![Run on Apify Store](https://img.shields.io/badge/Run%20on-Apify%20Store-00C27A)](https://apify.com/amagalhaes/b2b-lead-triage-gdpr-gate)
+[![MCP Server](https://img.shields.io/badge/MCP-Deterministic%20Gates-1F6FEB)](https://github.com/Kiberlabs/mcp-deterministic-gates)
+
+> **Cloud Pay-Per-Event API & MCP:** Run this gate directly on [Apify Store (`amagalhaes/b2b-lead-triage-gdpr-gate`)](https://apify.com/amagalhaes/b2b-lead-triage-gdpr-gate) or connect it to Claude Desktop / Cursor via [`Kiberlabs/mcp-deterministic-gates`](https://github.com/Kiberlabs/mcp-deterministic-gates).
 
 ![KiberLabs Omnichannel Lead Bot 24/7](assets/cover_02_lead_bot.jpg)
 
