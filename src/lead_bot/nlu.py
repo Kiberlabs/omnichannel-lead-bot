@@ -6,12 +6,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-from .models import Intent
+from .models import Intent, strip_invisible
 
 _CACHE_MAX_LEN = 256
 _CACHE_SIZE = 128
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _COMBINING = unicodedata.combining
 _LANG_TOKEN_RE = re.compile(r"[a-zñ]+")
 _WORD_RE = re.compile(r"\w+")
@@ -225,7 +224,7 @@ def _normalize_stripped(cleaned: str) -> str:
 def _normalize_uncached(text: str) -> str:
     if text.isascii():
         return " ".join(text.lower().split())
-    return _normalize_stripped(_ZERO_WIDTH_RE.sub("", text))
+    return _normalize_stripped(strip_invisible(text))
 
 
 @lru_cache(maxsize=_CACHE_SIZE)
@@ -266,7 +265,7 @@ def _detect_language_uncached(text: str, fallback: Literal["es", "en"]) -> Liter
     if text.isascii():
         low = text.lower()
         return _detect_language_core(text, low, True, set(_LANG_TOKEN_RE.findall(low)), fallback)
-    clean = unicodedata.normalize("NFC", _ZERO_WIDTH_RE.sub("", text))
+    clean = unicodedata.normalize("NFC", strip_invisible(text))
     low = clean.lower()
     return _detect_language_core(clean, low, clean.isascii(), set(_LANG_TOKEN_RE.findall(low)), fallback)
 
@@ -309,7 +308,7 @@ def _extract_budget_uncached(text: str) -> float | None:
         if _ASCII_DIGIT_RE.search(text) is None:
             return None
         return _extract_budget_from_stripped(text, None)
-    clean = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", text))
+    clean = unicodedata.normalize("NFKC", strip_invisible(text))
     return _extract_budget_from_stripped(clean, None)
 
 
@@ -335,7 +334,7 @@ def _classify_message_uncached(text: str, fallback_lang: Literal["es", "en"]) ->
         is_clean_ascii = True
         has_digits = _ASCII_DIGIT_RE.search(text) is not None
     else:
-        stripped = _ZERO_WIDTH_RE.sub("", text)
+        stripped = strip_invisible(text)
         clean = unicodedata.normalize("NFC", stripped)
         low = clean.lower()
         norm = _normalize_stripped(clean)
@@ -352,13 +351,13 @@ def _classify_message_uncached(text: str, fallback_lang: Literal["es", "en"]) ->
 
     lang = _detect_language_core(clean, low, is_clean_ascii, lang_tokens, fallback_lang)
 
+    if _match_token_phrase(norm, word_tokens, _OPTOUT_SINGLES, _OPTOUT_TRIGS):
+        return NLUResult(Intent.COMPLAINT_OPTOUT, lang, None, None, True)
+
     if ("http" in norm and norm.count("http://") + norm.count("https://") >= 3) or any(
         p in norm for p in _SPAM_PATTERNS
     ):
         return NLUResult(Intent.SPAM, lang, None, None, False)
-
-    if _match_token_phrase(norm, word_tokens, _OPTOUT_SINGLES, _OPTOUT_TRIGS):
-        return NLUResult(Intent.COMPLAINT_OPTOUT, lang, None, None, True)
 
     urgent = _match_token_phrase(norm, word_tokens, _URGENT_SINGLES, _URGENT_TRIGS)
     budget = _extract_budget_from_stripped(nfkc_clean, nfkc_low) if has_digits else None
@@ -387,7 +386,7 @@ def _classify_message_cached(text: str, fallback_lang: Literal["es", "en"]) -> N
 def classify_message(text: str, fallback_lang: Literal["es", "en"] = "es") -> NLUResult:
     """Zero-token bilingual NLU pipeline for intent, service, budget, urgency, and spam detection.
 
-    Priority order: spam (>=3 links or scam phrases) -> human escalation ->
+    Priority order: complaint_optout -> spam (>=3 links or scam phrases) -> human escalation ->
     service inquiry -> budget provided -> greeting -> unknown.
     """
     if len(text) <= _CACHE_MAX_LEN:

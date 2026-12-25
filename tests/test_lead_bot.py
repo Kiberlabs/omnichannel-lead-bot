@@ -853,3 +853,230 @@ def test_pareto_nlu_contract_locks_and_long_uncached_parity() -> None:
     assert res.service_need == "messaging_bot"
     assert res.budget_eur == 1250.0
     assert res.urgent is True
+
+
+def test_optout_supersedes_spam_and_enqueues_handoff(tmp_path: Path) -> None:
+    phrases = (
+        "Delete my data and stop sending me crypto airdrop spam",
+        "Unsubscribe me from https://a.com https://b.com https://c.com",
+        "Baja RGPD, deja de mandarme casino bonus",
+        "No me escribas mas, baja RGPD! Ya van 3 links: https://a.com https://b.com https://c.com",
+    )
+    with LeadStore(tmp_path / "optout_spam.db") as store:
+        engine = LeadQualificationEngine(store)
+        for idx, text in enumerate(phrases):
+            nlu = classify_message(text)
+            assert nlu.intent == Intent.COMPLAINT_OPTOUT
+            assert nlu.urgent is True
+            res = engine.handle_message(
+                IncomingMessage(
+                    channel="whatsapp",
+                    sender_id=f"gdpr_spam_{idx}",
+                    message_id=f"gs_{idx}",
+                    text=text,
+                )
+            )
+            assert res.session.state == LeadState.SILENCED
+            assert res.reply_text is None
+            assert res.handoff is not None
+            assert res.handoff.reason == "complaint_optout"
+            assert res.handoff.urgent is True
+        assert len(store.pending_handoffs()) == len(phrases)
+
+
+def test_invisible_unicode_cf_and_marks_stripped_consistently(tmp_path: Path) -> None:
+    for bad in ("\u00ad\u00ad", "\u034f\u034f", "\u2066\u2069", "\U000e0041\U000e0042"):
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id=bad, message_id="m1", text="hola")
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id="u1", message_id=bad, text="hola")
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id="u1", message_id="m1", text=bad)
+
+    for optout in (
+        "un\u00adsubscribe",
+        "un\u2066subscribe",
+        "stop\u034f messaging",
+        "bor\u2066ra mis datos",
+        "un\ufe0fsubscribe",
+        "de\u00adlete my data",
+        "ba\u00adja rgpd",
+    ):
+        assert classify_message(optout).intent == Intent.COMPLAINT_OPTOUT, repr(optout)
+
+    for spam in (
+        "cryp\u00adto airdrop",
+        "ht\u00adtp://a.com ht\u00adtp://b.com ht\u00adtp://c.com",
+    ):
+        assert classify_message(spam).intent == Intent.SPAM, repr(spam)
+
+    with LeadStore(tmp_path / "invisible_ids.db") as store:
+        engine = LeadQualificationEngine(store)
+        r1 = engine.handle_message(
+            IncomingMessage(channel="whatsapp", sender_id="alice", message_id="m1", text="delete my data")
+        )
+        assert r1.duplicate is False
+        assert r1.session.state == LeadState.SILENCED
+
+        r_dup = engine.handle_message(
+            IncomingMessage(channel="whatsapp", sender_id="alice", message_id="m\u00ad1", text="hello")
+        )
+        assert r_dup.duplicate is True
+
+        r_bypass = engine.handle_message(
+            IncomingMessage(channel="whatsapp", sender_id="alice\u00ad", message_id="m2", text="hello")
+        )
+        assert r_bypass.duplicate is False
+        assert r_bypass.session.state == LeadState.SILENCED
+        assert r_bypass.reply_text is None
+        assert len(store.pending_handoffs()) == 1
+
+
+def test_cross_sender_message_id_collision_and_legacy_migration(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    with LeadStore(tmp_path / "cross_sender.db") as store:
+        engine = LeadQualificationEngine(store)
+        r_a = engine.handle_message(
+            IncomingMessage(channel="telegram", sender_id="user_a", message_id="m1", text="hi")
+        )
+        assert r_a.duplicate is False
+
+        r_b = engine.handle_message(
+            IncomingMessage(channel="telegram", sender_id="user_b", message_id="m1", text="delete my data")
+        )
+        assert r_b.duplicate is False
+        assert r_b.session.state == LeadState.SILENCED
+        assert r_b.handoff is not None
+        assert r_b.handoff.reason == "complaint_optout"
+
+        r_b_retry = engine.handle_message(
+            IncomingMessage(channel="telegram", sender_id="user_b", message_id="m1", text="delete my data")
+        )
+        assert r_b_retry.duplicate is True
+        assert store.is_duplicate("telegram", "m1") is True
+        assert store.is_duplicate("telegram", "m1", "user_c") is False
+
+    # Legacy DB created with PRIMARY KEY (channel, message_id) migrates cleanly on open
+    legacy_db = tmp_path / "legacy_pk.db"
+    with closing(sqlite3.connect(str(legacy_db))) as conn:
+        conn.execute(
+            "CREATE TABLE processed_messages ("
+            "channel TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT NOT NULL, "
+            "received_at TEXT NOT NULL, PRIMARY KEY (channel, message_id))"
+        )
+        conn.execute(
+            "INSERT INTO processed_messages (channel, message_id, sender_id, received_at) "
+            "VALUES ('telegram', 'legacy_1', 'user_a', '2026-12-25T10:00:00+00:00')"
+        )
+        conn.commit()
+
+    with LeadStore(legacy_db) as store:
+        engine = LeadQualificationEngine(store)
+        assert store.is_duplicate("telegram", "legacy_1", "user_a") is True
+        assert store.is_duplicate("telegram", "legacy_1", "user_b") is False
+        res = engine.handle_message(
+            IncomingMessage(channel="telegram", sender_id="user_b", message_id="legacy_1", text="delete my data")
+        )
+        assert res.duplicate is False
+        assert res.session.state == LeadState.SILENCED
+
+
+def test_handoff_ready_and_out_of_order_sessions_resist_spam_downgrade(tmp_path: Path) -> None:
+    t_old = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    t_new = datetime(2026, 12, 25, 10, 5, tzinfo=timezone.utc)
+    t_after = datetime(2026, 12, 25, 10, 6, tzinfo=timezone.utc)
+
+    with LeadStore(tmp_path / "spam_guard.db") as store:
+        engine = LeadQualificationEngine(store)
+
+        q1 = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_urls",
+                message_id="u1",
+                text="I need web scraping, budget $1500",
+                received_at=t_new,
+            )
+        )
+        assert q1.session.state == LeadState.HANDOFF_READY
+
+        q_urls = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_urls",
+                message_id="u2",
+                text="Target sites: https://a.com https://b.com https://c.com",
+                received_at=t_after,
+            )
+        )
+        assert q_urls.session.state == LeadState.HANDOFF_READY
+        assert q_urls.reply_text is not None
+
+        q_ooo = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_urls",
+                message_id="u3",
+                text="crypto airdrop",
+                received_at=t_old,
+            )
+        )
+        assert q_ooo.session.state == LeadState.HANDOFF_READY
+        assert q_ooo.reply_text is not None
+
+        a1 = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_active",
+                message_id="a1",
+                text="Hola buenas",
+                received_at=t_new,
+            )
+        )
+        assert a1.session.state == LeadState.AWAITING_SERVICE
+
+        a_ooo = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_active",
+                message_id="a2",
+                text="crypto airdrop",
+                received_at=t_old,
+            )
+        )
+        assert a_ooo.session.state == LeadState.AWAITING_SERVICE
+        assert a_ooo.reply_text is None
+
+        a_spam = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_active",
+                message_id="a3",
+                text="crypto airdrop",
+                received_at=t_after,
+            )
+        )
+        assert a_spam.session.state == LeadState.SPAM_BLOCKED
+        assert a_spam.reply_text is None
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    ["0001-01-01T00:00:00+02:00", "9999-12-31T23:59:59-02:00"],
+)
+def test_ensure_utc_boundary_timestamps_raise_validation_error(bad_ts: str) -> None:
+    from lead_bot.models import ensure_utc
+
+    with pytest.raises(ValidationError):
+        IncomingMessage.model_validate(
+            {
+                "channel": "whatsapp",
+                "sender_id": "u1",
+                "message_id": "m1",
+                "text": "hi",
+                "received_at": bad_ts,
+            }
+        )
+    with pytest.raises(ValueError):
+        ensure_utc(datetime.fromisoformat(bad_ts))

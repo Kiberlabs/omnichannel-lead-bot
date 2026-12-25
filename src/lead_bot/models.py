@@ -1,17 +1,35 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]"
+)
+
+
+def strip_invisible(text: str) -> str:
+    """Remove invisible Unicode format characters and variation/joiner marks."""
+    if text.isascii():
+        return text
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    if cleaned.isascii():
+        return cleaned
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
 
 
 def ensure_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("Timestamp is outside the representable UTC range.") from exc
 
 
 class LeadState(str, Enum):
@@ -49,7 +67,7 @@ class IncomingMessage(BaseModel):
     @field_validator("sender_id", "message_id")
     @classmethod
     def _check_non_blank_id(cls, value: str) -> str:
-        stripped = _ZERO_WIDTH_RE.sub("", value).strip()
+        stripped = strip_invisible(value).strip()
         if len(stripped) < 2:
             raise ValueError("Identifier must contain at least 2 non-whitespace characters.")
         return stripped
@@ -57,7 +75,7 @@ class IncomingMessage(BaseModel):
     @field_validator("text")
     @classmethod
     def _check_non_blank_text(cls, value: str) -> str:
-        if not _ZERO_WIDTH_RE.sub("", value).strip():
+        if not strip_invisible(value).strip():
             raise ValueError("text must not be blank.")
         return value
 

@@ -49,10 +49,10 @@ CREATE TABLE IF NOT EXISTS lead_sessions (
 
 CREATE TABLE IF NOT EXISTS processed_messages (
     channel TEXT NOT NULL,
-    message_id TEXT NOT NULL,
     sender_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (channel, message_id)
+    PRIMARY KEY (channel, sender_id, message_id)
 );
 
 CREATE TABLE IF NOT EXISTS handoff_queue (
@@ -131,6 +131,7 @@ class LeadStore:
                         conn.execute("PRAGMA journal_mode=WAL;")
                     conn.execute("PRAGMA synchronous=NORMAL;")
                     conn.executescript(SCHEMA_SQL)
+                    self._migrate_processed_messages(conn)
                     break
                 except sqlite3.OperationalError as exc:
                     if "locked" not in str(exc).lower() or attempt == 19:
@@ -140,6 +141,35 @@ class LeadStore:
                 except BaseException:
                     self._drop_conn()
                     raise
+
+    def _migrate_processed_messages(self, conn: sqlite3.Connection) -> None:
+        pk_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(processed_messages);").fetchall() if r["pk"] > 0
+        }
+        if not pk_cols or "sender_id" in pk_cols:
+            return
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            pk_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(processed_messages);").fetchall() if r["pk"] > 0
+            }
+            if pk_cols and "sender_id" not in pk_cols:
+                conn.execute(
+                    "CREATE TABLE processed_messages_new ("
+                    "channel TEXT NOT NULL, sender_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "received_at TEXT NOT NULL, PRIMARY KEY (channel, sender_id, message_id))"
+                )
+                conn.execute(
+                    "INSERT INTO processed_messages_new (channel, sender_id, message_id, received_at) "
+                    "SELECT channel, sender_id, message_id, received_at FROM processed_messages"
+                )
+                conn.execute("DROP TABLE processed_messages;")
+                conn.execute("ALTER TABLE processed_messages_new RENAME TO processed_messages;")
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -173,13 +203,19 @@ class LeadStore:
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
 
-    def is_duplicate(self, channel: str, message_id: str) -> bool:
-        """Return True if (channel, message_id) has already been processed by a prior webhook delivery."""
+    def is_duplicate(self, channel: str, message_id: str, sender_id: str | None = None) -> bool:
+        """Return True if (channel, sender_id, message_id) has already been processed (or any sender if omitted)."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM processed_messages WHERE channel = ? AND message_id = ?",
-                (channel, message_id),
-            ).fetchone()
+            if sender_id is None:
+                row = self._conn.execute(
+                    "SELECT 1 FROM processed_messages WHERE channel = ? AND message_id = ?",
+                    (channel, message_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT 1 FROM processed_messages WHERE channel = ? AND sender_id = ? AND message_id = ?",
+                    (channel, sender_id, message_id),
+                ).fetchone()
             return row is not None
 
     def get_persisted_session(self, channel: str, sender_id: str) -> LeadSession | None:
@@ -221,9 +257,9 @@ class LeadStore:
         updated_iso = ensure_utc(session.updated_at).isoformat(timespec="microseconds")
         with self.transaction():
             cur = self._conn.execute(
-                "INSERT INTO processed_messages (channel, message_id, sender_id, received_at) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT(channel, message_id) DO NOTHING",
-                (msg.channel, msg.message_id, msg.sender_id, received_iso),
+                "INSERT INTO processed_messages (channel, sender_id, message_id, received_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(channel, sender_id, message_id) DO NOTHING",
+                (msg.channel, msg.sender_id, msg.message_id, received_iso),
             )
             if cur.rowcount == 0:
                 return False

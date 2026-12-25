@@ -116,7 +116,7 @@ class LeadQualificationEngine:
                 if persisted is not None
                 else LeadSession(channel=msg.channel, sender_id=msg.sender_id)
             )
-            if self.store.is_duplicate(msg.channel, msg.message_id):
+            if self.store.is_duplicate(msg.channel, msg.message_id, msg.sender_id):
                 return BotTurnResult(duplicate=True, intent=Intent.UNKNOWN, session=existing, reply_text=None)
 
             msg_ts = ensure_utc(msg.received_at)
@@ -153,11 +153,13 @@ class LeadQualificationEngine:
                         estimated_budget_eur=session.estimated_budget_eur,
                         urgent=True,
                     )
-            elif session.state == LeadState.SPAM_BLOCKED or nlu.intent == Intent.SPAM:
-                session.state = LeadState.SPAM_BLOCKED
-                reply = None
             elif session.state == LeadState.HANDOFF_READY:
                 reply = copy["already_handed_off"]
+            elif session.state == LeadState.SPAM_BLOCKED or (nlu.intent == Intent.SPAM and not is_out_of_order):
+                session.state = LeadState.SPAM_BLOCKED
+                reply = None
+            elif nlu.intent == Intent.SPAM:
+                reply = None
             elif nlu.intent == Intent.HUMAN_ESCALATION:
                 session.state = LeadState.HANDOFF_READY
                 handoff = HandoffPayload(
