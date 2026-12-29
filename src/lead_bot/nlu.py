@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-from .models import Intent, strip_invisible
+from .models import Intent, _ASCII_CONTROL_RE, strip_invisible
 
 _CACHE_MAX_LEN = 256
 _CACHE_SIZE = 128
@@ -45,7 +45,11 @@ _COMPLAINT_OPTOUT_PATTERNS = (
     "unsubscribe",
     "opt out",
     "opt-out",
-    "remove my",
+    "remove my data",
+    "remove my number",
+    "remove my email",
+    "remove my info",
+    "remove me",
     "delete my data",
     "erase my data",
     "gdpr removal",
@@ -62,7 +66,9 @@ _COMPLAINT_OPTOUT_PATTERNS = (
     "eliminar mis datos",
     "suprimir mis datos",
     "derecho al olvido",
-    "denunciar",
+    "voy a denunciar",
+    "denunciar spam",
+    "denunciar ante",
 )
 
 _SERVICE_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -222,7 +228,7 @@ def _normalize_stripped(cleaned: str) -> str:
 
 
 def _normalize_uncached(text: str) -> str:
-    if text.isascii():
+    if text.isascii() and _ASCII_CONTROL_RE.search(text) is None:
         return " ".join(text.lower().split())
     return _normalize_stripped(strip_invisible(text))
 
@@ -262,7 +268,7 @@ def _detect_language_core(
 
 
 def _detect_language_uncached(text: str, fallback: Literal["es", "en"]) -> Literal["es", "en"]:
-    if text.isascii():
+    if text.isascii() and _ASCII_CONTROL_RE.search(text) is None:
         low = text.lower()
         return _detect_language_core(text, low, True, set(_LANG_TOKEN_RE.findall(low)), fallback)
     clean = unicodedata.normalize("NFC", strip_invisible(text))
@@ -304,7 +310,7 @@ def _extract_budget_from_stripped(clean: str, low: str | None) -> float | None:
 
 
 def _extract_budget_uncached(text: str) -> float | None:
-    if text.isascii():
+    if text.isascii() and _ASCII_CONTROL_RE.search(text) is None:
         if _ASCII_DIGIT_RE.search(text) is None:
             return None
         return _extract_budget_from_stripped(text, None)
@@ -325,7 +331,7 @@ def extract_budget_eur(text: str) -> float | None:
 
 
 def _classify_message_uncached(text: str, fallback_lang: Literal["es", "en"]) -> NLUResult:
-    if text.isascii():
+    if text.isascii() and _ASCII_CONTROL_RE.search(text) is None:
         clean = text
         low = text.lower()
         norm = " ".join(low.split())

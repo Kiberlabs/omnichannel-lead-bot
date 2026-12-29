@@ -10,7 +10,7 @@
 
 A lightweight, **zero-token bilingual (Spanish & English) lead qualification engine** for WhatsApp Cloud API, Telegram Bots, and B2B Web Widgets.
 
-Built for SMEs and agencies that need instant `<1s` 24/7 lead intake without paying per-message LLM API costs or risking hallucinated pricing promises. Once a lead states their service need and approximate budget (or asks for a human specialist), the state machine atomically enqueues a structured `HandoffPayload` for the sales/engineering team.
+Built for SMEs and agencies that need fast, deterministic 24/7 lead intake without paying per-message LLM API costs or risking hallucinated pricing promises. Once a lead states their service need and approximate budget (or asks for a human specialist), the state machine atomically enqueues a structured `HandoffPayload` for the sales/engineering team.
 
 
 > **Public Evaluation Sandbox & Scope Note:** This repository contains the open reference core and deterministic `pytest` harness operating on synthetic fixtures (`data/sample_*`) under the [MIT License](LICENSE). Production connectors (live anti-bot scrapers, WhatsApp/Telegram cloud webhooks, ERP/SAP & VIES adapters, and multi-tenant deployment manifests) are maintained in **KiberLabs Private Enterprise Repositories** and delivered under client SOW.
@@ -27,23 +27,23 @@ sequenceDiagram
     participant Team as Human Sales / Engineer Queue
 
     Lead->>FSM: Webhook Message (channel, sender_id, message_id, text)
-    FSM->>DB: Check processed_messages (dedup webhook retries)
+    FSM->>DB: Check processed_messages (channel, sender_id, message_id)
     FSM->>NLU: Classify intent, language, service vertical, budget & urgency
     NLU-->>FSM: NLUResult (zero external API calls)
     FSM->>DB: Atomic transaction: save message_id + session + handoff
     alt Qualified (Service + Budget) or Human Requested
         DB-->>Team: Enqueue structured HandoffPayload
     end
-    FSM-->>Lead: Instant localized reply (<5 ms)
+    FSM-->>Lead: Deterministic localized reply (zero LLM calls)
 ```
 
 ## Key Engineering Highlights
 
 - **Zero-Token Bilingual NLU (`ES` + `EN`):** Deterministic intent, service-category, urgency, spam, and European/US budget parser (`1.200€`, `$1,500`, `650 euros`) with zero external API latency.
-- **Webhook Idempotency by Design:** Deduplicates `(channel, message_id)` inside an atomic SQLite transaction so WhatsApp/Telegram webhook retries never trigger double replies or duplicate handoffs.
+- **Webhook Idempotency by Design:** Deduplicates the 3-tuple `(channel, sender_id, message_id)` inside an atomic SQLite `BEGIN IMMEDIATE` transaction so WhatsApp/Telegram webhook retries never trigger double replies or duplicate handoffs, and per-chat message IDs never collide across senders.
 - **Single-Shot or Multi-Turn Intake:** Automatically skips redundant questions if a prospect provides both project scope and budget in their opening message.
-- **Instant Human Escape & Silent Spam Drop:** Escalates immediately when a user asks for a person, and silently drops spam payloads before polluting the CRM queue.
-- **GDPR/Complaint Silence Guard & Single-Touch Warm Nudges:** `COMPLAINT_OPTOUT` transitions the thread permanently to `SILENCED` (`reply_text=None` + single urgent operator alert), while `dispatch_warm_nudges()` sends at most one polite follow-up during business hours (`09:30–21:00`) persisted in SQLite `WAL` (`lead_nudges`).
+- **Instant Human Escape & Silent Spam Drop:** Escalates immediately when a user asks for a person, and silently drops spam payloads (including post-handoff and out-of-order spam) without polluting the CRM queue or mutating active session slots.
+- **GDPR/Complaint Silence Guard & Single-Touch Warm Nudges:** `COMPLAINT_OPTOUT` transitions the thread permanently to `SILENCED` (`reply_text=None` + single urgent operator alert, with subsequent turns short-circuited before NLU), while `dispatch_warm_nudges()` sends at most one polite follow-up during `Europe/Madrid` default business hours (`09:30–21:00` CET/CEST, with a zero-dependency stdlib fallback when host `tzdata` is absent) persisted in SQLite `WAL` (`lead_nudges`).
 
 ---
 

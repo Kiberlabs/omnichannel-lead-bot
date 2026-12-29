@@ -8,15 +8,18 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+_ASCII_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ZERO_WIDTH_RE = re.compile(
-    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]"
 )
 
 
 def strip_invisible(text: str) -> str:
-    """Remove invisible Unicode format characters and variation/joiner marks."""
+    """Remove invisible Unicode format/control characters (Cc except \\t\\n\\r, Cf) and variation/joiner marks."""
     if text.isascii():
-        return text
+        if _ASCII_CONTROL_RE.search(text) is None:
+            return text
+        return _ASCII_CONTROL_RE.sub("", text)
     cleaned = _ZERO_WIDTH_RE.sub("", text)
     if cleaned.isascii():
         return cleaned

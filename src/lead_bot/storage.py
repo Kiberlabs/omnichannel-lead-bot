@@ -12,8 +12,26 @@ from pathlib import Path
 
 from .models import HandoffPayload, IncomingMessage, LeadSession, LeadState, ensure_utc
 
+_LOCK_RETRY_DEADLINE_SEC = 5.0
+
+
+class _PathLock:
+    """Weak-referenceable RLock wrapper so _PATH_LOCKS evicts unused DB path entries."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> bool:
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self._lock.__exit__(exc_type, exc_val, exc_tb)  # type: ignore[arg-type]
+
+
 _PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[Path, _PathLock] = weakref.WeakValueDictionary()
 
 
 def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
@@ -23,14 +41,14 @@ def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
         conn.close()
 
 
-def _lock_for_path(db_path: Path) -> threading.RLock:
+def _lock_for_path(db_path: Path) -> _PathLock:
     if str(db_path) == ":memory:":
-        return threading.RLock()
+        return _PathLock()
     key = db_path.resolve()
     with _PATH_LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _PathLock()
             _PATH_LOCKS[key] = lock
         return lock
 
@@ -101,6 +119,7 @@ class LeadStore:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
         except BaseException:
             conn.close()
@@ -123,7 +142,8 @@ class LeadStore:
 
     def _init_schema(self) -> None:
         with self._lock:
-            for attempt in range(20):
+            deadline = time.monotonic() + _LOCK_RETRY_DEADLINE_SEC
+            while True:
                 try:
                     conn = self._ensure_conn()
                     row = conn.execute("PRAGMA journal_mode;").fetchone()
@@ -134,26 +154,28 @@ class LeadStore:
                     self._migrate_processed_messages(conn)
                     break
                 except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or attempt == 19:
+                    err = str(exc).lower()
+                    remaining = deadline - time.monotonic()
+                    if ("locked" not in err and "busy" not in err) or remaining <= 0:
                         self._drop_conn()
                         raise
-                    time.sleep(0.02 + random.uniform(0.0, 0.03))
+                    time.sleep(min(remaining, 0.02 + random.uniform(0.0, 0.03)))
                 except BaseException:
                     self._drop_conn()
                     raise
 
     def _migrate_processed_messages(self, conn: sqlite3.Connection) -> None:
-        pk_cols = {
-            r["name"] for r in conn.execute("PRAGMA table_info(processed_messages);").fetchall() if r["pk"] > 0
-        }
+        rows = conn.execute("PRAGMA table_info(processed_messages);").fetchall()
+        pk_cols = {r["name"] for r in rows if r["pk"] > 0}
         if not pk_cols or "sender_id" in pk_cols:
             return
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            pk_cols = {
-                r["name"] for r in conn.execute("PRAGMA table_info(processed_messages);").fetchall() if r["pk"] > 0
-            }
+            rows = conn.execute("PRAGMA table_info(processed_messages);").fetchall()
+            pk_cols = {r["name"] for r in rows if r["pk"] > 0}
             if pk_cols and "sender_id" not in pk_cols:
+                all_cols = {r["name"] for r in rows}
+                sender_expr = "COALESCE(sender_id, '')" if "sender_id" in all_cols else "''"
                 conn.execute(
                     "CREATE TABLE processed_messages_new ("
                     "channel TEXT NOT NULL, sender_id TEXT NOT NULL, message_id TEXT NOT NULL, "
@@ -161,14 +183,20 @@ class LeadStore:
                 )
                 conn.execute(
                     "INSERT INTO processed_messages_new (channel, sender_id, message_id, received_at) "
-                    "SELECT channel, sender_id, message_id, received_at FROM processed_messages"
+                    f"SELECT channel, {sender_expr}, message_id, received_at FROM processed_messages"
                 )
                 conn.execute("DROP TABLE processed_messages;")
                 conn.execute("ALTER TABLE processed_messages_new RENAME TO processed_messages;")
             conn.execute("COMMIT;")
         except BaseException:
             if conn.in_transaction:
-                conn.execute("ROLLBACK;")
+                try:
+                    conn.execute("ROLLBACK;")
+                except BaseException:
+                    try:
+                        self._drop_conn()
+                    except BaseException:
+                        pass
             raise
 
     @contextmanager
@@ -177,24 +205,33 @@ class LeadStore:
         with self._lock:
             is_outer = self._tx_depth == 0
             if is_outer:
-                for attempt in range(20):
+                deadline = time.monotonic() + _LOCK_RETRY_DEADLINE_SEC
+                while True:
                     try:
                         self._conn.execute("BEGIN IMMEDIATE;")
                         break
                     except sqlite3.OperationalError as exc:
-                        if "locked" not in str(exc).lower() or attempt == 19:
+                        err = str(exc).lower()
+                        remaining = deadline - time.monotonic()
+                        if ("locked" not in err and "busy" not in err) or remaining <= 0:
                             raise
-                        time.sleep(0.02 + random.uniform(0.0, 0.03))
+                        time.sleep(min(remaining, 0.02 + random.uniform(0.0, 0.03)))
             self._tx_depth += 1
             try:
                 yield
+                if is_outer and self._conn_box[0] is not None and self._conn_box[0].in_transaction:
+                    self._conn_box[0].execute("COMMIT;")
             except BaseException:
-                if is_outer and self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK;")
+                conn = self._conn_box[0]
+                if is_outer and conn is not None and conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except BaseException:
+                        try:
+                            self._drop_conn()
+                        except BaseException:
+                            pass
                 raise
-            else:
-                if is_outer and self._conn.in_transaction:
-                    self._conn.execute("COMMIT;")
             finally:
                 self._tx_depth -= 1
 
@@ -245,6 +282,17 @@ class LeadStore:
         if persisted is not None:
             return persisted
         return LeadSession(channel=channel, sender_id=sender_id)  # type: ignore[arg-type]
+
+    def record_processed_message(self, msg: IncomingMessage) -> bool:
+        """Atomically record (channel, sender_id, message_id) without modifying lead_sessions."""
+        received_iso = ensure_utc(msg.received_at).isoformat(timespec="microseconds")
+        with self.transaction():
+            cur = self._conn.execute(
+                "INSERT INTO processed_messages (channel, sender_id, message_id, received_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(channel, sender_id, message_id) DO NOTHING",
+                (msg.channel, msg.sender_id, msg.message_id, received_iso),
+            )
+            return cur.rowcount > 0
 
     def commit_turn(
         self,

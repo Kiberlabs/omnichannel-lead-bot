@@ -19,19 +19,35 @@ def _last_sunday_of_month(year: int, month: int) -> date:
 class _EuropeMadridFallbackTZ(tzinfo):
     """EU CET/CEST fallback when tzdata is absent on host."""
 
+    def _dst_bounds_utc(self, year: int) -> tuple[datetime, datetime]:
+        return (
+            datetime.combine(_last_sunday_of_month(year, 3), time(1, 0)),
+            datetime.combine(_last_sunday_of_month(year, 10), time(1, 0)),
+        )
+
     def _is_dst_utc(self, utc_dt: datetime) -> bool:
         naive_utc = utc_dt.replace(tzinfo=None)
-        start = datetime.combine(_last_sunday_of_month(utc_dt.year, 3), time(1, 0))
-        end = datetime.combine(_last_sunday_of_month(utc_dt.year, 10), time(1, 0))
+        start, end = self._dst_bounds_utc(naive_utc.year)
         return start <= naive_utc < end
 
     def fromutc(self, dt: datetime) -> datetime:
-        return dt + timedelta(hours=2 if self._is_dst_utc(dt) else 1)
+        naive_utc = dt.replace(tzinfo=None)
+        start, end = self._dst_bounds_utc(naive_utc.year)
+        if start <= naive_utc < end:
+            return (dt + timedelta(hours=2)).replace(fold=0)
+        fold = 1 if end <= naive_utc < end + timedelta(hours=1) else 0
+        return (dt + timedelta(hours=1)).replace(fold=fold)
 
     def utcoffset(self, dt: datetime | None) -> timedelta:
         if dt is None:
             return timedelta(hours=1)
-        return timedelta(hours=2 if self._is_dst_utc(dt - timedelta(hours=1)) else 1)
+        naive = dt.replace(tzinfo=None)
+        probe = timedelta(hours=1 if dt.fold else 2)
+        try:
+            is_dst = self._is_dst_utc(naive - probe)
+        except OverflowError:
+            return timedelta(hours=1)
+        return timedelta(hours=2 if is_dst else 1)
 
     def dst(self, dt: datetime | None) -> timedelta:
         return timedelta(hours=1) if self.utcoffset(dt) == timedelta(hours=2) else timedelta(0)
@@ -106,95 +122,109 @@ class LeadQualificationEngine:
     def handle_message(self, msg: IncomingMessage) -> BotTurnResult:
         """Process one inbound webhook turn with idempotent deduplication and state transitions.
 
-        Flow: check duplicate message_id -> run bilingual NLU -> merge captured service/budget
-        into session -> compute next state/reply/handoff -> atomically commit to SQLite WAL.
+        Flow: check duplicate message_id -> short-circuit SILENCED -> run bilingual NLU ->
+        enforce opt-out/spam/handoff guards -> merge captured service/budget into session ->
+        compute next state/reply/handoff -> atomically commit to SQLite WAL.
         """
         with self.store.transaction():
+            msg_ts = ensure_utc(msg.received_at)
             persisted = self.store.get_persisted_session(msg.channel, msg.sender_id)
             existing = (
                 persisted
                 if persisted is not None
-                else LeadSession(channel=msg.channel, sender_id=msg.sender_id)
+                else LeadSession(channel=msg.channel, sender_id=msg.sender_id, updated_at=msg_ts)
             )
             if self.store.is_duplicate(msg.channel, msg.message_id, msg.sender_id):
                 return BotTurnResult(duplicate=True, intent=Intent.UNKNOWN, session=existing, reply_text=None)
 
-            msg_ts = ensure_utc(msg.received_at)
+            if existing.state == LeadState.SILENCED:
+                committed = self.store.record_processed_message(msg)
+                return BotTurnResult(
+                    duplicate=not committed,
+                    intent=Intent.UNKNOWN,
+                    session=existing,
+                    reply_text=None,
+                    handoff=None,
+                )
+
             is_out_of_order = persisted is not None and msg_ts < existing.updated_at
 
             nlu = classify_message(msg.text, fallback_lang=existing.lang)
             session = existing.model_copy(deep=True)
-            if not is_out_of_order:
-                session.lang = nlu.lang
-            session.urgent = session.urgent or nlu.urgent
-            session.updated_at = max(existing.updated_at, msg_ts) if persisted is not None else msg_ts
-
-            if nlu.service_need and (not is_out_of_order or session.service_need is None):
-                session.service_need = nlu.service_need
-            if nlu.budget_eur is not None and (not is_out_of_order or session.estimated_budget_eur is None):
-                session.estimated_budget_eur = nlu.budget_eur
-
-            copy = _COPY[session.lang]
             handoff: HandoffPayload | None = None
             reply: str | None = None
 
-            if session.state == LeadState.SILENCED or nlu.intent == Intent.COMPLAINT_OPTOUT:
-                was_silenced = session.state == LeadState.SILENCED
+            if nlu.intent == Intent.COMPLAINT_OPTOUT:
                 session.state = LeadState.SILENCED
                 session.urgent = True
                 reply = None
-                if not was_silenced:
+                handoff = HandoffPayload(
+                    sender_id=session.sender_id,
+                    channel=session.channel,
+                    lang=session.lang,
+                    reason="complaint_optout",
+                    service_need=session.service_need,
+                    estimated_budget_eur=session.estimated_budget_eur,
+                    urgent=True,
+                )
+            elif session.state == LeadState.SPAM_BLOCKED:
+                reply = None
+            elif nlu.intent == Intent.SPAM:
+                if not is_out_of_order and session.state != LeadState.HANDOFF_READY:
+                    session.state = LeadState.SPAM_BLOCKED
+                reply = None
+            elif session.state == LeadState.HANDOFF_READY:
+                reply = _COPY[session.lang]["already_handed_off"]
+            else:
+                if not is_out_of_order:
+                    session.lang = nlu.lang
+                session.urgent = session.urgent or nlu.urgent
+                session.updated_at = max(existing.updated_at, msg_ts) if persisted is not None else msg_ts
+
+                if nlu.service_need and (not is_out_of_order or session.service_need is None):
+                    session.service_need = nlu.service_need
+                if nlu.budget_eur is not None and (not is_out_of_order or session.estimated_budget_eur is None):
+                    session.estimated_budget_eur = nlu.budget_eur
+
+                copy = _COPY[session.lang]
+                if nlu.intent == Intent.HUMAN_ESCALATION:
+                    session.state = LeadState.HANDOFF_READY
                     handoff = HandoffPayload(
                         sender_id=session.sender_id,
                         channel=session.channel,
                         lang=session.lang,
-                        reason="complaint_optout",
+                        reason="human_requested",
                         service_need=session.service_need,
                         estimated_budget_eur=session.estimated_budget_eur,
-                        urgent=True,
+                        urgent=session.urgent,
                     )
-            elif session.state == LeadState.HANDOFF_READY:
-                reply = copy["already_handed_off"]
-            elif session.state == LeadState.SPAM_BLOCKED or (nlu.intent == Intent.SPAM and not is_out_of_order):
-                session.state = LeadState.SPAM_BLOCKED
-                reply = None
-            elif nlu.intent == Intent.SPAM:
-                reply = None
-            elif nlu.intent == Intent.HUMAN_ESCALATION:
-                session.state = LeadState.HANDOFF_READY
-                handoff = HandoffPayload(
-                    sender_id=session.sender_id,
-                    channel=session.channel,
-                    lang=session.lang,
-                    reason="human_requested",
-                    service_need=session.service_need,
-                    estimated_budget_eur=session.estimated_budget_eur,
-                    urgent=session.urgent,
-                )
-                reply = copy["handoff_human"]
-            elif session.service_need and session.estimated_budget_eur is not None:
-                session.state = LeadState.HANDOFF_READY
-                handoff = HandoffPayload(
-                    sender_id=session.sender_id,
-                    channel=session.channel,
-                    lang=session.lang,
-                    reason="qualified_lead",
-                    service_need=session.service_need,
-                    estimated_budget_eur=session.estimated_budget_eur,
-                    urgent=session.urgent,
-                )
-                reply = copy["handoff_qualified"].format(
-                    service=session.service_need,
-                    budget=session.estimated_budget_eur,
-                )
-            elif session.service_need is None:
-                session.state = LeadState.AWAITING_SERVICE
-                reply = copy["ask_service"]
-            else:
-                session.state = LeadState.AWAITING_BUDGET
-                reply = copy["ask_budget"].format(service=session.service_need)
+                    reply = copy["handoff_human"]
+                elif session.service_need and session.estimated_budget_eur is not None:
+                    session.state = LeadState.HANDOFF_READY
+                    handoff = HandoffPayload(
+                        sender_id=session.sender_id,
+                        channel=session.channel,
+                        lang=session.lang,
+                        reason="qualified_lead",
+                        service_need=session.service_need,
+                        estimated_budget_eur=session.estimated_budget_eur,
+                        urgent=session.urgent,
+                    )
+                    reply = copy["handoff_qualified"].format(
+                        service=session.service_need,
+                        budget=session.estimated_budget_eur,
+                    )
+                elif session.service_need is None:
+                    session.state = LeadState.AWAITING_SERVICE
+                    reply = copy["ask_service"]
+                else:
+                    session.state = LeadState.AWAITING_BUDGET
+                    reply = copy["ask_budget"].format(service=session.service_need)
 
-            committed = self.store.commit_turn(msg, session, handoff)
+            if persisted is not None and session == existing and handoff is None:
+                committed = self.store.record_processed_message(msg)
+            else:
+                committed = self.store.commit_turn(msg, session, handoff)
             if not committed:
                 return BotTurnResult(duplicate=True, intent=nlu.intent, session=existing, reply_text=None)
 

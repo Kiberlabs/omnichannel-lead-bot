@@ -1001,6 +1001,7 @@ def test_handoff_ready_and_out_of_order_sessions_resist_spam_downgrade(tmp_path:
         )
         assert q1.session.state == LeadState.HANDOFF_READY
 
+        # Spam payloads after HANDOFF_READY are silently dropped (reply_text=None) without downgrading state
         q_urls = engine.handle_message(
             IncomingMessage(
                 channel="whatsapp",
@@ -1011,7 +1012,7 @@ def test_handoff_ready_and_out_of_order_sessions_resist_spam_downgrade(tmp_path:
             )
         )
         assert q_urls.session.state == LeadState.HANDOFF_READY
-        assert q_urls.reply_text is not None
+        assert q_urls.reply_text is None
 
         q_ooo = engine.handle_message(
             IncomingMessage(
@@ -1023,7 +1024,19 @@ def test_handoff_ready_and_out_of_order_sessions_resist_spam_downgrade(tmp_path:
             )
         )
         assert q_ooo.session.state == LeadState.HANDOFF_READY
-        assert q_ooo.reply_text is not None
+        assert q_ooo.reply_text is None
+
+        q_benign = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="lead_urls",
+                message_id="u4",
+                text="Thanks, when can we start?",
+                received_at=t_after + timedelta(minutes=1),
+            )
+        )
+        assert q_benign.session.state == LeadState.HANDOFF_READY
+        assert q_benign.reply_text is not None
 
         a1 = engine.handle_message(
             IncomingMessage(
@@ -1080,3 +1093,497 @@ def test_ensure_utc_boundary_timestamps_raise_validation_error(bad_ts: str) -> N
         )
     with pytest.raises(ValueError):
         ensure_utc(datetime.fromisoformat(bad_ts))
+
+
+def test_transaction_failed_commit_rolls_back_and_does_not_poison_conn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case A: COMMIT raises OperationalError while ROLLBACK succeeds -> connection stays clean and reusable
+    class _FailCommitOnceConn(sqlite3.Connection):
+        fail_commit = True
+
+        def execute(self, sql: str, *args, **kwargs):
+            if self.fail_commit and sql.strip().upper().startswith("COMMIT"):
+                self.fail_commit = False
+                raise sqlite3.OperationalError("simulated disk I/O error on COMMIT")
+            return super().execute(sql, *args, **kwargs)
+
+    db_a = tmp_path / "commit_fail_a.db"
+    with LeadStore(db_a) as store:
+        store._drop_conn()
+        orig_connect = store._connect
+
+        def _connect_fail_commit() -> sqlite3.Connection:
+            conn = sqlite3.connect(
+                str(store.db_path),
+                timeout=5.0,
+                check_same_thread=False,
+                isolation_level=None,
+                factory=_FailCommitOnceConn,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            return conn
+
+        monkeypatch.setattr(store, "_connect", _connect_fail_commit)
+        msg1 = IncomingMessage(channel="whatsapp", sender_id="u_cf", message_id="m_cf_1", text="Hola")
+        sess1 = LeadSession(channel="whatsapp", sender_id="u_cf", state=LeadState.AWAITING_SERVICE)
+
+        with pytest.raises(sqlite3.OperationalError, match="simulated disk I/O error on COMMIT"):
+            store.commit_turn(msg1, sess1)
+
+        assert store._tx_depth == 0
+        assert store._conn_box[0] is not None
+        assert store._conn_box[0].in_transaction is False
+        assert store.is_duplicate("whatsapp", "m_cf_1", "u_cf") is False
+
+        monkeypatch.setattr(store, "_connect", orig_connect)
+        msg2 = IncomingMessage(channel="whatsapp", sender_id="u_cf", message_id="m_cf_2", text="Hola")
+        assert store.commit_turn(msg2, sess1) is True
+        assert store.is_duplicate("whatsapp", "m_cf_2", "u_cf") is True
+
+    # Case B: Both COMMIT and ROLLBACK fail -> _drop_conn() discards poisoned connection and next turn recovers
+    class _FailCommitAndRollbackConn(sqlite3.Connection):
+        def execute(self, sql: str, *args, **kwargs):
+            upper = sql.strip().upper()
+            if upper.startswith("COMMIT"):
+                raise sqlite3.OperationalError("simulated COMMIT failure")
+            if upper.startswith("ROLLBACK"):
+                raise sqlite3.OperationalError("simulated ROLLBACK failure")
+            return super().execute(sql, *args, **kwargs)
+
+    db_b = tmp_path / "commit_fail_b.db"
+    with LeadStore(db_b) as store:
+        store._drop_conn()
+        orig_connect = store._connect
+        use_broken = {"flag": True}
+
+        def _connect_broken_once() -> sqlite3.Connection:
+            if use_broken["flag"]:
+                use_broken["flag"] = False
+                conn = sqlite3.connect(
+                    str(store.db_path),
+                    timeout=5.0,
+                    check_same_thread=False,
+                    isolation_level=None,
+                    factory=_FailCommitAndRollbackConn,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                return conn
+            return orig_connect()
+
+        monkeypatch.setattr(store, "_connect", _connect_broken_once)
+        msg1 = IncomingMessage(channel="web", sender_id="u_rb", message_id="m_rb_1", text="Hi")
+        sess1 = LeadSession(channel="web", sender_id="u_rb", state=LeadState.AWAITING_SERVICE)
+
+        with pytest.raises(sqlite3.OperationalError, match="simulated COMMIT failure"):
+            store.commit_turn(msg1, sess1)
+
+        assert store._tx_depth == 0
+        assert store._conn_box[0] is None
+
+        msg2 = IncomingMessage(channel="web", sender_id="u_rb", message_id="m_rb_2", text="Hi")
+        assert store.commit_turn(msg2, sess1) is True
+        assert store.get_session("web", "u_rb").state == LeadState.AWAITING_SERVICE
+
+
+def test_state_machine_silenced_short_circuit_spam_before_handoff_and_deferred_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lead_bot.state_machine as sm
+    from lead_bot.nlu import NLUResult
+
+    t0 = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 26, 10, 5, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 26, 10, 10, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 26, 10, 15, tzinfo=timezone.utc)
+
+    with LeadStore(tmp_path / "fsm_guards.db") as store:
+        engine = LeadQualificationEngine(store)
+
+        # 1. SILENCED short-circuits immediately after dedup: skips NLU and never profiles/mutates session
+        engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="gdpr_user",
+                message_id="g1",
+                text="Need web scraping",
+                received_at=t0,
+            )
+        )
+        r_opt = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="gdpr_user",
+                message_id="g2",
+                text="Delete my data please",
+                received_at=t1,
+            )
+        )
+        assert r_opt.session.state == LeadState.SILENCED
+        assert r_opt.session.updated_at == t0
+        assert r_opt.session.service_need == "web_scraping"
+        assert r_opt.session.estimated_budget_eur is None
+
+        orig_classify = sm.classify_message
+
+        def _forbid_nlu(*args, **kwargs):
+            raise AssertionError("classify_message must not be called for SILENCED threads")
+
+        monkeypatch.setattr(sm, "classify_message", _forbid_nlu)
+        r_after_silence = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="gdpr_user",
+                message_id="g3",
+                text="Necesito un bot de WhatsApp urgente presupuesto 5000€",
+                received_at=t2,
+            )
+        )
+        monkeypatch.setattr(sm, "classify_message", orig_classify)
+
+        assert r_after_silence.duplicate is False
+        assert r_after_silence.reply_text is None
+        assert r_after_silence.handoff is None
+        assert r_after_silence.session.state == LeadState.SILENCED
+        persisted_silenced = store.get_session("whatsapp", "gdpr_user")
+        assert persisted_silenced.lang == "en"
+        assert persisted_silenced.service_need == "web_scraping"
+        assert persisted_silenced.estimated_budget_eur is None
+        assert persisted_silenced.updated_at == t0
+        assert store.is_duplicate("whatsapp", "g3", "gdpr_user") is True
+
+        # 2. SPAM after HANDOFF_READY is silently dropped (reply_text=None), and HANDOFF_READY slots stay immutable
+        r_qual = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="handed_lead",
+                message_id="h1",
+                text="Need web scraping, budget $1500",
+                received_at=t1,
+            )
+        )
+        assert r_qual.session.state == LeadState.HANDOFF_READY
+        r_spam_post = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="handed_lead",
+                message_id="h2",
+                text="Claim free crypto airdrop now!",
+                received_at=t2,
+            )
+        )
+        assert r_spam_post.session.state == LeadState.HANDOFF_READY
+        assert r_spam_post.reply_text is None
+        assert r_spam_post.handoff is None
+
+        r_followup = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="handed_lead",
+                message_id="h3",
+                text="Hola, quiero cambiar a bot WhatsApp urgente 9000€",
+                received_at=t3,
+            )
+        )
+        assert r_followup.session.state == LeadState.HANDOFF_READY
+        assert r_followup.reply_text == sm._COPY["en"]["already_handed_off"]
+        persisted_handed = store.get_session("whatsapp", "handed_lead")
+        assert persisted_handed.lang == "en"
+        assert persisted_handed.service_need == "web_scraping"
+        assert persisted_handed.estimated_budget_eur == 1500.0
+        assert persisted_handed.urgent is False
+        assert persisted_handed.updated_at == t1
+
+        # 3. Out-of-order SPAM cannot poison an active AWAITING_BUDGET lead's slots, urgency, lang, or updated_at
+        r_active = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="active_lead",
+                message_id="a1",
+                text="Necesito scraping de datos",
+                received_at=t2,
+            )
+        )
+        assert r_active.session.state == LeadState.AWAITING_BUDGET
+        assert r_active.session.lang == "es"
+        assert r_active.session.estimated_budget_eur is None
+        assert r_active.session.urgent is False
+
+        monkeypatch.setattr(
+            sm,
+            "classify_message",
+            lambda *a, **kw: NLUResult(Intent.SPAM, "en", "ecommerce_ai", 200000.0, True),
+        )
+        r_ooo_spam = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="active_lead",
+                message_id="a2",
+                text="crypto airdrop win $200k asap",
+                received_at=t1,
+            )
+        )
+        monkeypatch.setattr(sm, "classify_message", orig_classify)
+
+        assert r_ooo_spam.intent == Intent.SPAM
+        assert r_ooo_spam.reply_text is None
+        assert r_ooo_spam.session.state == LeadState.AWAITING_BUDGET
+        persisted_active = store.get_session("whatsapp", "active_lead")
+        assert persisted_active.lang == "es"
+        assert persisted_active.service_need == "web_scraping"
+        assert persisted_active.estimated_budget_eur is None
+        assert persisted_active.urgent is False
+        assert persisted_active.updated_at == t2
+
+        # Next benign turn does NOT auto-qualify with spammer's bogus 200k budget
+        r_benign = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="active_lead",
+                message_id="a3",
+                text="Hola",
+                received_at=t3,
+            )
+        )
+        assert r_benign.session.state == LeadState.AWAITING_BUDGET
+        assert r_benign.session.estimated_budget_eur is None
+        assert r_benign.handoff is None
+
+        # 4. SPAM_BLOCKED session ignores subsequent messages without mutating slots/lang/updated_at
+        r_sp1 = engine.handle_message(
+            IncomingMessage(
+                channel="web",
+                sender_id="spammer_1",
+                message_id="sp1",
+                text="Claim free crypto airdrop now!",
+                received_at=t1,
+            )
+        )
+        assert r_sp1.session.state == LeadState.SPAM_BLOCKED
+        r_sp2 = engine.handle_message(
+            IncomingMessage(
+                channel="web",
+                sender_id="spammer_1",
+                message_id="sp2",
+                text="Hi, need web scraping urgently $2000",
+                received_at=t2,
+            )
+        )
+        assert r_sp2.session.state == LeadState.SPAM_BLOCKED
+        assert r_sp2.reply_text is None
+        persisted_sp = store.get_session("web", "spammer_1")
+        assert persisted_sp.service_need is None
+        assert persisted_sp.estimated_budget_eur is None
+        assert persisted_sp.urgent is False
+        assert persisted_sp.updated_at == t1
+
+
+def test_control_chars_stripped_in_validation_and_nlu_ascii_fast_path() -> None:
+    from lead_bot.models import strip_invisible
+    from lead_bot.nlu import _normalize, detect_language
+
+    assert strip_invisible("hello\t\n\rworld") == "hello\t\n\rworld"
+    assert strip_invisible("cr\x00ypto\x07 \x1bairdrop\x9b") == "crypto airdrop"
+
+    for bad in ("\x00\x00", "\x1b\x1b", "\x07\x08", "\x85\x9b"):
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="web", sender_id=bad, message_id="m1", text="hola")
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="web", sender_id="u1", message_id=bad, text="hola")
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="web", sender_id="u1", message_id="m1", text=bad)
+
+    cleaned_msg = IncomingMessage(channel="web", sender_id="alice\x00", message_id="m\x1b1", text="hello")
+    assert cleaned_msg.sender_id == "alice"
+    assert cleaned_msg.message_id == "m1"
+
+    assert _normalize("cr\x00ypto\x07 airdrop") == "crypto airdrop"
+    assert detect_language("hel\x00lo ne\x00ed", "es") == "en"
+    assert extract_budget_eur("$1\x00,500") == 1500.0
+    assert classify_message("cr\x00ypto airdrop").intent == Intent.SPAM
+    assert classify_message("un\x00subscribe").intent == Intent.COMPLAINT_OPTOUT
+    assert classify_message("un\x07subscribe").intent == Intent.COMPLAINT_OPTOUT
+    assert classify_message("un\x1bsubscribe").intent == Intent.COMPLAINT_OPTOUT
+    assert classify_message("un\x9bsubscribe").intent == Intent.COMPLAINT_OPTOUT
+    assert classify_message("ht\x00tp://a.com ht\x00tp://b.com ht\x00tp://c.com").intent == Intent.SPAM
+
+
+def test_storage_bounded_lock_deadline_legacy_migration_and_weakref_path_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+    import lead_bot.storage as storage_mod
+
+    # 1. Monotonic deadline bounds BEGIN IMMEDIATE retries (1 attempt after 5.1s busy_timeout stall, not 20x5s)
+    attempts = {"count": 0}
+    fake_now = {"t": 100.0}
+
+    class _LockedConn(sqlite3.Connection):
+        def execute(self, sql: str, *args, **kwargs):
+            if sql.strip().upper().startswith("BEGIN IMMEDIATE"):
+                attempts["count"] += 1
+                fake_now["t"] += 5.1
+                raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(storage_mod.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(storage_mod.time, "sleep", lambda _s: None)
+
+    with LeadStore(tmp_path / "deadline.db") as store:
+        store._drop_conn()
+
+        def _connect_locked() -> sqlite3.Connection:
+            conn = sqlite3.connect(
+                str(store.db_path),
+                timeout=5.0,
+                check_same_thread=False,
+                isolation_level=None,
+                factory=_LockedConn,
+            )
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        monkeypatch.setattr(store, "_connect", _connect_locked)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with store.transaction():
+                pass
+        assert attempts["count"] == 1
+
+    # 2. Legacy DB without sender_id column migrates cleanly
+    no_sender_db = tmp_path / "legacy_no_sender.db"
+    with closing(sqlite3.connect(str(no_sender_db))) as conn:
+        conn.execute(
+            "CREATE TABLE processed_messages ("
+            "channel TEXT NOT NULL, message_id TEXT NOT NULL, received_at TEXT NOT NULL, "
+            "PRIMARY KEY (channel, message_id))"
+        )
+        conn.execute(
+            "INSERT INTO processed_messages (channel, message_id, received_at) "
+            "VALUES ('whatsapp', 'old_msg_1', '2026-12-20T10:00:00+00:00')"
+        )
+        conn.commit()
+
+    with LeadStore(no_sender_db) as store:
+        assert store.is_duplicate("whatsapp", "old_msg_1") is True
+        assert store.is_duplicate("whatsapp", "old_msg_1", "") is True
+
+    # 3. Legacy DB with nullable sender_id containing NULL migrates cleanly via COALESCE
+    null_sender_db = tmp_path / "legacy_null_sender.db"
+    with closing(sqlite3.connect(str(null_sender_db))) as conn:
+        conn.execute(
+            "CREATE TABLE processed_messages ("
+            "channel TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT, received_at TEXT NOT NULL, "
+            "PRIMARY KEY (channel, message_id))"
+        )
+        conn.execute(
+            "INSERT INTO processed_messages (channel, message_id, sender_id, received_at) "
+            "VALUES ('telegram', 'null_1', NULL, '2026-12-20T10:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO processed_messages (channel, message_id, sender_id, received_at) "
+            "VALUES ('telegram', 'real_1', 'u_real', '2026-12-20T10:01:00+00:00')"
+        )
+        conn.commit()
+
+    with LeadStore(null_sender_db) as store:
+        assert store.is_duplicate("telegram", "null_1", "") is True
+        assert store.is_duplicate("telegram", "real_1", "u_real") is True
+
+    # 4. _PATH_LOCKS uses weakref eviction when all LeadStore instances for a path are GC'd
+    ephemeral_db = tmp_path / "ephemeral_lock.db"
+    resolved_key = ephemeral_db.resolve()
+
+    def _open_and_release() -> None:
+        s1 = LeadStore(ephemeral_db)
+        s2 = LeadStore(ephemeral_db)
+        assert s1._lock is s2._lock
+        assert resolved_key in storage_mod._PATH_LOCKS
+        s1.close()
+        s2.close()
+
+    _open_and_release()
+    gc.collect()
+    assert resolved_key not in storage_mod._PATH_LOCKS
+
+
+def test_optout_narrowed_remove_my_and_denunciar_no_false_silencing(tmp_path: Path) -> None:
+    benign_shopify = classify_message("Can you automate a workflow to remove my out-of-stock Shopify items?")
+    assert benign_shopify.intent == Intent.SERVICE_INQUIRY
+    assert benign_shopify.intent != Intent.COMPLAINT_OPTOUT
+
+    benign_internal = classify_message("Necesito un bot para denunciar incidencias internas")
+    assert benign_internal.intent == Intent.SERVICE_INQUIRY
+    assert benign_internal.service_need == "messaging_bot"
+
+    with LeadStore(tmp_path / "no_false_silence.db") as store:
+        engine = LeadQualificationEngine(store)
+        turn = engine.handle_message(
+            IncomingMessage(
+                channel="web",
+                sender_id="shopify_owner",
+                message_id="sh1",
+                text="Can you automate a workflow to remove my out-of-stock Shopify items?",
+            )
+        )
+        assert turn.session.state == LeadState.AWAITING_BUDGET
+        assert turn.reply_text is not None
+
+    for optout in (
+        "Please remove my data",
+        "Remove my number from your list",
+        "Remove my email immediately",
+        "Remove my info",
+        "Please remove me",
+        "Os voy a denunciar",
+        "Quiero denunciar spam",
+        "Voy a denunciar ante la AEPD",
+    ):
+        assert classify_message(optout).intent == Intent.COMPLAINT_OPTOUT, repr(optout)
+
+
+def test_madrid_fallback_tz_october_dst_fold_roundtrip() -> None:
+    from lead_bot.state_machine import _EuropeMadridFallbackTZ
+
+    tz = _EuropeMadridFallbackTZ()
+
+    # 2026-10-25 00:30 UTC -> 02:30 CEST (+02:00, fold=0)
+    u_before = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc)
+    local_before = u_before.astimezone(tz)
+    assert (local_before.hour, local_before.minute) == (2, 30)
+    assert local_before.fold == 0
+    assert local_before.utcoffset() == timedelta(hours=2)
+    assert local_before.tzname() == "CEST"
+    assert local_before.astimezone(timezone.utc) == u_before
+
+    # 2026-10-25 01:30 UTC -> 02:30 CET (+01:00, fold=1)
+    u_after = datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc)
+    local_after = u_after.astimezone(tz)
+    assert (local_after.hour, local_after.minute) == (2, 30)
+    assert local_after.fold == 1
+    assert local_after.utcoffset() == timedelta(hours=1)
+    assert local_after.tzname() == "CET"
+    assert local_after.astimezone(timezone.utc) == u_after
+
+    # 2026-10-25 02:00 UTC -> 03:00 CET (+01:00, fold=0)
+    u_post = datetime(2026, 10, 25, 2, 0, tzinfo=timezone.utc)
+    local_post = u_post.astimezone(tz)
+    assert (local_post.hour, local_post.minute) == (3, 0)
+    assert local_post.fold == 0
+    assert local_post.utcoffset() == timedelta(hours=1)
+    assert local_post.astimezone(timezone.utc) == u_post
+
+    # Direct wall-clock fold disambiguation
+    assert datetime(2026, 10, 25, 2, 30, tzinfo=tz, fold=0).utcoffset() == timedelta(hours=2)
+    assert datetime(2026, 10, 25, 2, 30, tzinfo=tz, fold=1).utcoffset() == timedelta(hours=1)
+
+    # Spring-forward transition (2026-03-29 01:00 UTC -> 03:00 CEST)
+    u_spring_before = datetime(2026, 3, 29, 0, 59, tzinfo=timezone.utc)
+    u_spring_at = datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc)
+    assert u_spring_before.astimezone(tz).utcoffset() == timedelta(hours=1)
+    assert u_spring_at.astimezone(tz).utcoffset() == timedelta(hours=2)
+    assert u_spring_at.astimezone(tz).hour == 3
+    assert u_spring_at.astimezone(tz).astimezone(timezone.utc) == u_spring_at
