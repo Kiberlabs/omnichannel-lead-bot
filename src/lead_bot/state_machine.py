@@ -155,6 +155,8 @@ class LeadQualificationEngine:
             reply: str | None = None
 
             if nlu.intent == Intent.COMPLAINT_OPTOUT:
+                if persisted is None:
+                    session.lang = nlu.lang
                 session.state = LeadState.SILENCED
                 session.urgent = True
                 reply = None

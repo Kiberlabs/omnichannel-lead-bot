@@ -1587,3 +1587,106 @@ def test_madrid_fallback_tz_october_dst_fold_roundtrip() -> None:
     assert u_spring_at.astimezone(tz).utcoffset() == timedelta(hours=2)
     assert u_spring_at.astimezone(tz).hour == 3
     assert u_spring_at.astimezone(tz).astimezone(timezone.utc) == u_spring_at
+
+
+def test_supplementary_vs_mongolian_fvs_and_hangul_fillers_stripped(tmp_path: Path) -> None:
+    invisible_chars = (
+        "\U000e0100",
+        "\U000e01ef",
+        "\u180b",
+        "\u180c",
+        "\u180d",
+        "\u115f",
+        "\u1160",
+        "\u3164",
+        "\uffa0",
+    )
+
+    for ch in invisible_chars:
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id="u1", message_id="m1", text=ch)
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id=ch * 2, message_id="m1", text="hola")
+        with pytest.raises(ValidationError):
+            IncomingMessage(channel="whatsapp", sender_id="u1", message_id=ch * 2, text="hola")
+
+        assert classify_message(f"un{ch}subscribe").intent == Intent.COMPLAINT_OPTOUT, repr(ch)
+        assert classify_message(f"cryp{ch}to airdrop").intent == Intent.SPAM, repr(ch)
+
+    with LeadStore(tmp_path / "vs_silence.db") as store:
+        engine = LeadQualificationEngine(store)
+        r_opt = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="en_opt",
+                message_id="m1",
+                text="Hi, please delete my data",
+            )
+        )
+        assert r_opt.session.state == LeadState.SILENCED
+        assert r_opt.reply_text is None
+        assert r_opt.handoff is not None
+        assert len(store.pending_handoffs()) == 1
+
+        for idx, ch in enumerate(("\U000e0100", "\u180b", "\u3164", "\uffa0"), start=2):
+            r_bypass = engine.handle_message(
+                IncomingMessage(
+                    channel="whatsapp",
+                    sender_id=f"en_opt{ch}",
+                    message_id=f"m{idx}",
+                    text="Hi, need web scraping budget $2000",
+                )
+            )
+            assert r_bypass.duplicate is False
+            assert r_bypass.session.sender_id == "en_opt"
+            assert r_bypass.session.state == LeadState.SILENCED
+            assert r_bypass.reply_text is None
+            assert r_bypass.handoff is None
+
+        assert len(store.pending_handoffs()) == 1
+
+
+def test_first_turn_english_optout_preserves_detected_lang(tmp_path: Path) -> None:
+    with LeadStore(tmp_path / "optout_lang.db") as store:
+        engine = LeadQualificationEngine(store)
+
+        # Brand-new English user opting out on turn 1 gets lang="en" in session and handoff
+        r_new = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="en_first_optout",
+                message_id="o1",
+                text="Hi, please delete my data",
+            )
+        )
+        assert r_new.intent == Intent.COMPLAINT_OPTOUT
+        assert r_new.session.state == LeadState.SILENCED
+        assert r_new.session.lang == "en"
+        assert r_new.reply_text is None
+        assert r_new.handoff is not None
+        assert r_new.handoff.reason == "complaint_optout"
+        assert r_new.handoff.lang == "en"
+        assert store.get_session("whatsapp", "en_first_optout").lang == "en"
+
+        # Existing persisted Spanish session keeps its stored lang="es" even on English opt-out
+        r_es = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="es_existing",
+                message_id="e1",
+                text="Hola, necesito scraping de datos",
+            )
+        )
+        assert r_es.session.lang == "es"
+        r_es_opt = engine.handle_message(
+            IncomingMessage(
+                channel="whatsapp",
+                sender_id="es_existing",
+                message_id="e2",
+                text="Hi, please delete my data",
+            )
+        )
+        assert r_es_opt.session.state == LeadState.SILENCED
+        assert r_es_opt.session.lang == "es"
+        assert r_es_opt.handoff is not None
+        assert r_es_opt.handoff.lang == "es"
